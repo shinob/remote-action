@@ -5,8 +5,9 @@
 
 .DESCRIPTION
     1. 指示ファイル（data\request.json）を作成
-    2. schtasks /Run で RemoteAction タスクを起動
+    2. RemoteAction タスクが常駐していなければ schtasks /Run で起動（常駐中なら起動しない）
     3. result.json が書き出されるのを待って、結果を表示
+       指示が数秒拾われないとき（常駐が終了する瞬間に書いた場合など）は、タスクを起動し直す
 
 .EXAMPLE
     # スクリーンショットだけを撮る
@@ -77,6 +78,29 @@ $ErrorActionPreference = 'Stop'
 
 $requestPath = Join-Path $WorkDir 'request.json'
 $resultPath  = Join-Path $WorkDir 'result.json'
+$lockPath    = Join-Path $WorkDir 'resident.lock'
+
+# 指示が拾われないまま、この時間が過ぎたらタスクを起動し直す（ミリ秒）
+$retryKickMs = 3000
+
+# 常駐プロセスは resident.lock を排他で開いたままにしている。開けなければ常駐中と判断する
+function Test-ResidentRunning {
+    if (-not (Test-Path -LiteralPath $lockPath)) { return $false }
+    try {
+        $fs = [System.IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
+        $fs.Dispose()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+function Start-RemoteActionTask {
+    schtasks /Run /TN $TaskName | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "タスク '$TaskName' を起動できませんでした（登録されているか確認してください）"
+    }
+}
 
 if (-not (Test-Path $WorkDir)) {
     New-Item -ItemType Directory -Path $WorkDir | Out-Null
@@ -156,10 +180,10 @@ $tmp = "$requestPath.tmp"
 $request | ConvertTo-Json -Depth 5 | Out-File -FilePath $tmp -Encoding utf8
 Move-Item -Path $tmp -Destination $requestPath -Force
 
-schtasks /Run /TN $TaskName | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "タスク '$TaskName' を起動できませんでした（登録されているか確認してください）"
+if (-not (Test-ResidentRunning)) {
+    Start-RemoteActionTask
 }
+$lastKick = Get-Date
 
 # 指示に含まれる待ち時間（wait の ms、click の delayMs）の合計を、待つ時間に上乗せする
 $plannedMs = 0
@@ -183,6 +207,12 @@ while ((Get-Date) -lt $deadline) {
         } catch {
             # 書き込み途中の場合は次の周回で読み直す
         }
+    }
+    # 指示ファイルが残ったまま = まだ誰にも拾われていない。常駐が終了した直後などなので、起動し直す
+    # （常駐中ならタスクスケジューラが二重起動を無視し、起動した側も resident.lock を見てすぐ終了する）
+    if ((Test-Path $requestPath) -and ((Get-Date) - $lastKick).TotalMilliseconds -ge $retryKickMs) {
+        Start-RemoteActionTask
+        $lastKick = Get-Date
     }
     Start-Sleep -Milliseconds 300
 }

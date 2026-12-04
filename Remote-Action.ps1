@@ -34,10 +34,28 @@
 
     実行結果は result.json に、履歴は remote-action.log に書き出します。
     読み込んだ request.json は二重実行を防ぐため last-request.json に移動します。
+
+    常駐:
+      起動すると、すぐには終了せず次の request.json を待ち続けます（起動とフォーカス移動の待ちをなくすため）。
+      request.json の出現はファイル監視で即座に検知し、念のため一定間隔でも確認します。
+        - 速いモード: FastIntervalMs（既定 1秒）おきに確認。FastCount 回（既定 10回）続けて指示がなければ遅いモードへ
+        - 遅いモード: SlowIntervalMs（既定 10秒）おきに確認。SlowCount 回（既定 10回）続けて指示がなければ終了
+        - 指示が来たら速いモードに戻る
+      動いている間は data\resident.lock を開いたままにします。Invoke-RemoteAction.ps1 はこれを見て、
+      止まっているときだけタスクを起動します。-Once を付けると、従来どおり1回だけ処理して終了します。
 #>
 param(
     [string]$RequestPath = (Join-Path $PSScriptRoot 'data\request.json'),
-    [string]$ScreenshotDir = (Join-Path $PSScriptRoot 'screenshots')
+    [string]$ScreenshotDir = (Join-Path $PSScriptRoot 'screenshots'),
+
+    # 1回だけ処理して終了する（常駐しない）
+    [switch]$Once,
+
+    # 常駐中の確認間隔と回数
+    [int]$FastIntervalMs = 1000,
+    [int]$FastCount = 10,
+    [int]$SlowIntervalMs = 10000,
+    [int]$SlowCount = 10
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +64,7 @@ $workDir         = Split-Path $RequestPath -Parent
 $resultPath      = Join-Path $workDir 'result.json'
 $lastRequestPath = Join-Path $workDir 'last-request.json'
 $logPath         = Join-Path $workDir 'remote-action.log'
+$lockPath        = Join-Path $workDir 'resident.lock'
 $screenshotScript = Join-Path $PSScriptRoot 'Take-Screenshot.ps1'
 
 if (-not (Test-Path $workDir)) {
@@ -378,92 +397,151 @@ function Save-Result($Result) {
     Move-Item -Path $tmp -Destination $resultPath -Force
 }
 
-$startedAt = Get-Date
-$requestId = $null
-$steps     = New-Object System.Collections.ArrayList
-$allOk     = $true
-$topError  = $null
+# 指示ファイルを1つ処理して result.json を書き出す。結果（成功したか）は $script:LastRequestOk に入れる
+function Invoke-Request {
+    $startedAt = Get-Date
+    $requestId = $null
+    $steps     = New-Object System.Collections.ArrayList
+    $allOk     = $true
+    $topError  = $null
 
-try {
-    if (-not (Test-Path $RequestPath)) {
-        throw "指示ファイルがありません: $RequestPath"
-    }
-
-    $raw = Get-Content -Path $RequestPath -Raw -Encoding UTF8
-    # 二重実行を防ぐため、読み込んだらすぐに移動する
-    Move-Item -Path $RequestPath -Destination $lastRequestPath -Force
-
-    $request   = $raw | ConvertFrom-Json
-    $requestId = Get-Prop $request 'id' $null
-    # 全体を @() で囲む（if 式の結果は要素1つの配列が単一の値に展開され、Count が取れなくなるため）
-    $actions   = @(if ($request.PSObject.Properties.Name -contains 'actions') { $request.actions } else { $request })
-
-    Write-Log "開始 id=$requestId 操作数=$($actions.Count)"
-
-    foreach ($a in $actions) {
-        $name = [string](Get-Prop $a 'action' '')
-        $step = [ordered]@{ action = $name; success = $false }
-        try {
-            switch ($name) {
-                'click' {
-                    $info = Invoke-Click $a
-                    foreach ($k in $info.Keys) { $step[$k] = $info[$k] }
-                }
-                'drag' {
-                    $info = Invoke-Drag $a
-                    foreach ($k in $info.Keys) { $step[$k] = $info[$k] }
-                }
-                'type' {
-                    $info = Invoke-Type $a
-                    foreach ($k in $info.Keys) { $step[$k] = $info[$k] }
-                }
-                'key' {
-                    $combo = [string](Get-Prop $a 'keys' '')
-                    Invoke-KeyCombo $combo
-                    $step.keys = $combo
-                }
-                'wait' {
-                    $ms = [int](Get-Prop $a 'ms' 1000)
-                    Start-Sleep -Milliseconds $ms
-                    $step.ms = $ms
-                }
-                'screenshot' {
-                    $mode = [string](Get-Prop $a 'mode' 'All')
-                    $file = & $screenshotScript -Mode $mode -OutDir $ScreenshotDir -PassThru
-                    $step.file = [string]$file
-                }
-                default {
-                    throw "不明なアクションです: '$name'（click / drag / type / key / wait / screenshot）"
-                }
-            }
-            $step.success = $true
-        } catch {
-            $step.error = $_.Exception.Message
-            $allOk = $false
+    try {
+        if (-not (Test-Path $RequestPath)) {
+            throw "指示ファイルがありません: $RequestPath"
         }
 
-        [void]$steps.Add([pscustomobject]$step)
-        $detail = ($step.GetEnumerator() | Where-Object { $_.Key -ne 'action' } | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
-        Write-Log "  $name $detail"
+        $raw = Get-Content -Path $RequestPath -Raw -Encoding UTF8
+        # 二重実行を防ぐため、読み込んだらすぐに移動する
+        Move-Item -Path $RequestPath -Destination $lastRequestPath -Force
 
-        # 失敗したら残りの操作は実行しない
-        if (-not $step.success) { break }
+        $request   = $raw | ConvertFrom-Json
+        $requestId = Get-Prop $request 'id' $null
+        # 全体を @() で囲む（if 式の結果は要素1つの配列が単一の値に展開され、Count が取れなくなるため）
+        $actions   = @(if ($request.PSObject.Properties.Name -contains 'actions') { $request.actions } else { $request })
+
+        Write-Log "開始 id=$requestId 操作数=$($actions.Count)"
+
+        foreach ($a in $actions) {
+            $name = [string](Get-Prop $a 'action' '')
+            $step = [ordered]@{ action = $name; success = $false }
+            try {
+                switch ($name) {
+                    'click' {
+                        $info = Invoke-Click $a
+                        foreach ($k in $info.Keys) { $step[$k] = $info[$k] }
+                    }
+                    'drag' {
+                        $info = Invoke-Drag $a
+                        foreach ($k in $info.Keys) { $step[$k] = $info[$k] }
+                    }
+                    'type' {
+                        $info = Invoke-Type $a
+                        foreach ($k in $info.Keys) { $step[$k] = $info[$k] }
+                    }
+                    'key' {
+                        $combo = [string](Get-Prop $a 'keys' '')
+                        Invoke-KeyCombo $combo
+                        $step.keys = $combo
+                    }
+                    'wait' {
+                        $ms = [int](Get-Prop $a 'ms' 1000)
+                        Start-Sleep -Milliseconds $ms
+                        $step.ms = $ms
+                    }
+                    'screenshot' {
+                        $mode = [string](Get-Prop $a 'mode' 'All')
+                        $file = & $screenshotScript -Mode $mode -OutDir $ScreenshotDir -PassThru
+                        $step.file = [string]$file
+                    }
+                    default {
+                        throw "不明なアクションです: '$name'（click / drag / type / key / wait / screenshot）"
+                    }
+                }
+                $step.success = $true
+            } catch {
+                $step.error = $_.Exception.Message
+                $allOk = $false
+            }
+
+            [void]$steps.Add([pscustomobject]$step)
+            $detail = ($step.GetEnumerator() | Where-Object { $_.Key -ne 'action' } | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
+            Write-Log "  $name $detail"
+
+            # 失敗したら残りの操作は実行しない
+            if (-not $step.success) { break }
+        }
+    } catch {
+        $topError = $_.Exception.Message
+        $allOk = $false
+        Write-Log "エラー: $topError"
     }
-} catch {
-    $topError = $_.Exception.Message
-    $allOk = $false
-    Write-Log "エラー: $topError"
+
+    $result = [ordered]@{
+        id         = $requestId
+        success    = $allOk
+        startedAt  = $startedAt.ToString('o')
+        finishedAt = (Get-Date).ToString('o')
+        error      = $topError
+        steps      = @($steps)
+    }
+    Save-Result $result
+    Write-Log "終了 id=$requestId success=$allOk"
+    $script:LastRequestOk = $allOk
 }
 
-$result = [ordered]@{
-    id         = $requestId
-    success    = $allOk
-    startedAt  = $startedAt.ToString('o')
-    finishedAt = (Get-Date).ToString('o')
-    error      = $topError
-    steps      = @($steps)
+# 常駐の目印（resident.lock）を排他で開く。呼び出し側が確認のため一瞬開いていることがあるので、少し再試行する
+function Open-ResidentLock {
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            return [System.IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+        } catch {
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    return $null
 }
-Save-Result $result
-Write-Log "終了 id=$requestId success=$allOk"
 
-if (-not $allOk) { exit 1 }
+if ($Once) {
+    $script:LastRequestOk = $false
+    Invoke-Request
+    if (-not $script:LastRequestOk) { exit 1 }
+    exit 0
+}
+
+$lock = Open-ResidentLock
+if ($null -eq $lock) {
+    # すでに別の常駐プロセスが動いている（そちらが指示を処理する）
+    Write-Log "常駐: 別のプロセスが動いているため終了 pid=$PID"
+    exit 0
+}
+
+$watcher = New-Object System.IO.FileSystemWatcher -ArgumentList $workDir, (Split-Path $RequestPath -Leaf)
+# 呼び出し側は .tmp に書いてから名前を変えるので、作成と名前変更の両方を監視する
+$changeTypes = [System.IO.WatcherChangeTypes]::Created -bor [System.IO.WatcherChangeTypes]::Renamed
+$misses = 0
+$limit  = $FastCount + $SlowCount
+Write-Log "常駐開始 pid=$PID 速い=${FastIntervalMs}ms×$FastCount 遅い=${SlowIntervalMs}ms×$SlowCount"
+
+try {
+    while ($true) {
+        if (Test-Path -LiteralPath $RequestPath) {
+            try {
+                Invoke-Request
+            } catch {
+                Write-Log "エラー（常駐は続行）: $($_.Exception.Message)"
+            }
+            $misses = 0
+            continue
+        }
+        if ($misses -ge $limit) { break }
+
+        $interval = if ($misses -lt $FastCount) { $FastIntervalMs } else { $SlowIntervalMs }
+        # 通知が来ればすぐに戻る。来なければ $interval で戻って、念のため確認する
+        $wait = $watcher.WaitForChanged($changeTypes, $interval)
+        if ($wait.TimedOut) { $misses++ }
+    }
+} finally {
+    $watcher.Dispose()
+    $lock.Dispose()
+    Write-Log "常駐終了 pid=$PID"
+}

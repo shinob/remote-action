@@ -82,8 +82,11 @@ foreach ($name in $Task) {
     $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments -WorkingDirectory $baseDir
     # Interactive = ログイン中のユーザーの画面上で動かす（schtasks の /IT と同じ）。パスワードは保存しない
     $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+    # Remote-Action.ps1 は常駐し、指示が来なくなると約2分で自分から終了する。
+    # 実行時間の上限は、固まったときの安全装置として長めにしておく（止められても次の指示で起動し直される）
+    # IgnoreNew = 動いている間に起動されても、二重には起動しない
     $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-                     -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew
+                     -ExecutionTimeLimit (New-TimeSpan -Hours 8) -MultipleInstances IgnoreNew
 
     $verb = if ($existing) { 'タスクを登録し直す' } else { 'タスクを登録' }
     if ($PSCmdlet.ShouldProcess("$name -> $scriptPath", $verb)) {
