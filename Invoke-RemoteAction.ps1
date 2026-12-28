@@ -44,6 +44,10 @@ param(
     [switch]$Double,
     [switch]$ReturnCursor,
 
+    # クリックでボタンを押し続ける時間（ミリ秒）。ドラッグでは使わない
+    [ValidateRange(0, 60000)]
+    [int]$HoldMs = 80,
+
     # ドラッグの終了座標（指定すると、-X/-Y から -ToX/-ToY へドラッグする）
     [Nullable[int]]$ToX,
     [Nullable[int]]$ToY,
@@ -144,6 +148,7 @@ if ($Json) {
             y            = $Y
             button       = $Button
             double       = [bool]$Double
+            holdMs       = $HoldMs
             returnCursor = [bool]$ReturnCursor
         }
     }
@@ -185,12 +190,16 @@ if (-not (Test-ResidentRunning)) {
 }
 $lastKick = Get-Date
 
-# 指示に含まれる待ち時間（wait の ms、click の delayMs）の合計を、待つ時間に上乗せする
+# 指示に含まれる待ち時間（wait の ms、click の delayMs と holdMs など）の合計を、待つ時間に上乗せする
 $plannedMs = 0
 $plannedActions = @(if ($request.actions) { $request.actions } else { $request })
 foreach ($a in $plannedActions) {
     if ($a.action -eq 'wait') { $plannedMs += $(if ($null -ne $a.ms) { [int]$a.ms } else { 1000 }) }
-    if ($a.action -eq 'click' -and $null -ne $a.delayMs) { $plannedMs += [int]$a.delayMs }
+    if ($a.action -eq 'click') {
+        $clickHoldMs = $(if ($null -ne $a.holdMs) { [int]$a.holdMs } else { 80 })
+        $plannedMs += $clickHoldMs * $(if ($a.double) { 2 } else { 1 })
+        if ($null -ne $a.delayMs) { $plannedMs += [int]$a.delayMs }
+    }
     if ($a.action -eq 'drag') {
         $plannedMs += $(if ($null -ne $a.durationMs) { [int]$a.durationMs } else { 500 })
         $plannedMs += $(if ($null -ne $a.holdMs) { [int]$a.holdMs } else { 200 })

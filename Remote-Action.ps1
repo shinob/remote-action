@@ -154,16 +154,7 @@ public static class RemoteActionNative {
     [DllImport("user32.dll", SetLastError = true)]
     static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-    public static void Click(uint downFlag, uint upFlag) {
-        INPUT[] inputs = new INPUT[2];
-        inputs[0].type = INPUT_MOUSE;
-        inputs[0].u.mi.dwFlags = downFlag;
-        inputs[1].type = INPUT_MOUSE;
-        inputs[1].u.mi.dwFlags = upFlag;
-        Send(inputs);
-    }
-
-    // ボタンを押す、または離すだけの入力を1つ送る（ドラッグ用）
+    // ボタンを押す、または離すだけの入力を1つ送る
     public static void MouseButton(uint flag) {
         INPUT[] inputs = new INPUT[1];
         inputs[0].type = INPUT_MOUSE;
@@ -231,6 +222,39 @@ function Get-Button($A) {
     return $button
 }
 
+function Test-CursorAt([int]$X, [int]$Y) {
+    $c = [System.Windows.Forms.Cursor]::Position
+    return ($c.X -eq $X -and $c.Y -eq $Y)
+}
+
+# カーソルを動かし、本当に目的の位置へ移ったことを確かめる。
+# SetCursorPos は、成功を返しても実際には動いていないことがある（リモート接続中など）。
+function Move-CursorVerified([int]$X, [int]$Y) {
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    foreach ($try in 1..3) {
+        [void][RemoteActionNative]::SetCursorPos($X, $Y)
+        Start-Sleep -Milliseconds 50
+        if (Test-CursorAt $X $Y) { return }
+        # 別の方式（移動イベント）でも試す
+        [RemoteActionNative]::MoveTo($X, $Y, $vs.X, $vs.Y, $vs.Width, $vs.Height)
+        Start-Sleep -Milliseconds 50
+        if (Test-CursorAt $X $Y) { return }
+    }
+    $c = [System.Windows.Forms.Cursor]::Position
+    throw "カーソルを ($X, $Y) へ動かせませんでした（現在位置: $($c.X), $($c.Y)）。クリックはしていません"
+}
+
+# 押す → holdMs 待つ → 離す
+function Send-Click($Flags, [int]$HoldMs) {
+    [RemoteActionNative]::MouseButton($Flags[0])
+    try {
+        if ($HoldMs -gt 0) { Start-Sleep -Milliseconds $HoldMs }
+    } finally {
+        # 途中で失敗しても、ボタンが押されたままにならないように必ず離す
+        [RemoteActionNative]::MouseButton($Flags[1])
+    }
+}
+
 function Invoke-Click($A) {
     if ($null -eq (Get-Prop $A 'x' $null) -or $null -eq (Get-Prop $A 'y' $null)) {
         throw 'click には x と y が必要です'
@@ -241,23 +265,31 @@ function Invoke-Click($A) {
 
     $button = Get-Button $A
     $double       = [bool](Get-Prop $A 'double' $false)
+    $holdMs       = [Math]::Max(0, [int](Get-Prop $A 'holdMs' 80))
     $delayMs      = [int](Get-Prop $A 'delayMs' 0)
     $returnCursor = [bool](Get-Prop $A 'returnCursor' $false)
+
+    # 1回目に押してから2回目に押すまでが判定時間を超えると、ダブルクリックにならない
+    $doubleClickMs = [System.Windows.Forms.SystemInformation]::DoubleClickTime
+    if ($double -and $holdMs + 100 -ge $doubleClickMs) {
+        throw "holdMs が長すぎてダブルクリックになりません: $holdMs（Windows の判定時間: $doubleClickMs ミリ秒）"
+    }
 
     if ($delayMs -gt 0) { Start-Sleep -Milliseconds $delayMs }
 
     $original = [System.Windows.Forms.Cursor]::Position
 
-    if (-not [RemoteActionNative]::SetCursorPos($x, $y)) {
-        throw 'マウスカーソルの移動に失敗しました'
-    }
-    Start-Sleep -Milliseconds 50
+    Move-CursorVerified $x $y
 
     $flags = $buttonFlags[$button]
-    [RemoteActionNative]::Click($flags[0], $flags[1])
+    Send-Click $flags $holdMs
     if ($double) {
         Start-Sleep -Milliseconds 50
-        [RemoteActionNative]::Click($flags[0], $flags[1])
+        Send-Click $flags $holdMs
+    }
+    if (-not (Test-CursorAt $x $y)) {
+        $c = [System.Windows.Forms.Cursor]::Position
+        throw "クリック中にカーソルが ($x, $y) から ($($c.X), $($c.Y)) へ動きました。クリックが効いたかどうかは画面で確認してください"
     }
 
     if ($returnCursor) {
@@ -265,7 +297,7 @@ function Invoke-Click($A) {
         [void][RemoteActionNative]::SetCursorPos($original.X, $original.Y)
     }
 
-    return [ordered]@{ x = $imgX; y = $imgY; screenX = $x; screenY = $y; button = $button; double = $double }
+    return [ordered]@{ x = $imgX; y = $imgY; screenX = $x; screenY = $y; button = $button; double = $double; holdMs = $holdMs }
 }
 
 function Invoke-Drag($A) {
