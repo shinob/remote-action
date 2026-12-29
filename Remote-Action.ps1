@@ -29,10 +29,23 @@
       type      text: 入力する文字列（日本語可。改行は Enter、タブは Tab として送る）
                  intervalMs: 1文字ごとの間隔（既定 10）
       key        keys: "Enter" "Tab" "Esc" "Ctrl+A" "Shift+Tab" などのキー指定
+                 ImeOff / ImeOn: 日本語入力をオフ / オンにする
       wait       ms: 待ち時間（既定 1000）
       screenshot mode: All|Primary（既定 All）
       ocr        全モニターを撮影し、文字と座標を CSV に書き出す（PC の中だけで処理する）
                  unit: Line|Word（既定 Line）
+      find       画面から文字か見本の画像を探し、見つかった数を確かめる（違えば失敗し、残りの操作をしない）
+                 findText: 探す文字 / match: exact|contains|regex（既定 exact。全角・半角と空白の違いは無視）
+                 findTemplate: 見本の画像（PNG）のパス / minScore: 一致度の下限（既定 0.8）
+                 region: 探す範囲 { x, y, width, height } / rowOf: この文字と同じ高さだけを探す
+                 waitMs: 見つかるまで待つ時間（既定 0） / expect: 期待する数（既定 1）
+                 optional: true なら、数が違っても失敗にしない（結果の found で分かる）
+      find_click find で1件に決まったら、その中心をクリックする（0件や複数なら押さない）
+                 find の項目 + offsetX, offsetY / button / double / holdMs / returnCursor
+      ink        region の中の暗い画素を数え、min 未満か max 超なら失敗する
+                 nearText, match: region を、この文字の左上からの相対位置にする / darkness: 明るさの上限（既定 90）
+      focused    フォーカスがある部品を調べる / assertName: 名前に含む文字 / assertType: Edit, Button など
+                 assertWindow: 最前面のウィンドウのタイトルに含む文字
 
     実行結果は result.json に、履歴は remote-action.log に書き出します。
     読み込んだ request.json は二重実行を防ぐため last-request.json に移動します。
@@ -76,6 +89,8 @@ $logPath         = Join-Path $workDir 'remote-action.log'
 $lockPath        = Join-Path $workDir 'resident.lock'
 $screenshotScript = Join-Path $PSScriptRoot 'Take-Screenshot.ps1'
 $ocrScript        = Join-Path $PSScriptRoot 'Get-OcrCsv.ps1'
+$searchDir        = Join-Path $workDir 'work'
+. (Join-Path $PSScriptRoot 'Screen-Search.ps1')
 
 if (-not (Test-Path $workDir)) {
     New-Item -ItemType Directory -Path $workDir | Out-Null
@@ -153,6 +168,19 @@ public static class RemoteActionNative {
         INPUT up = down;
         up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
         Send(new INPUT[] { down, up });
+    }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder text, int maxCount);
+
+    // 最前面のウィンドウのタイトル
+    public static string ForegroundTitle() {
+        System.Text.StringBuilder s = new System.Text.StringBuilder(512);
+        GetWindowText(GetForegroundWindow(), s, s.Capacity);
+        return s.ToString();
     }
 
     [DllImport("user32.dll")]
@@ -488,6 +516,7 @@ $keyAliases = @{
     esc = 'Escape'; backspace = 'Back'; bs = 'Back'; del = 'Delete'; ins = 'Insert'
     ctrl = 'ControlKey'; control = 'ControlKey'; shift = 'ShiftKey'; alt = 'Menu'; win = 'LWin'
     pgup = 'PageUp'; pgdn = 'PageDown'; return = 'Enter'
+    imeon = '22'; imeoff = '26'   # 日本語入力のオン・オフ（VK_IME_ON / VK_IME_OFF）
 }
 # 拡張キー（正しく動かすために KEYEVENTF_EXTENDEDKEY が必要なキー）
 $extendedKeys = @('Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Up', 'Down', 'Left', 'Right', 'LWin', 'RWin')
@@ -539,6 +568,183 @@ function Invoke-Type($A) {
         if ($intervalMs -gt 0) { Start-Sleep -Milliseconds $intervalMs }
     }
     return [ordered]@{ length = $text.Length }
+}
+
+# 探すための一時的な撮影。成功したら Clear-WorkCapture で消し、失敗したときだけ screenshots に残す
+function New-WorkCapture {
+    return [string](& $screenshotScript -Mode All -OutDir $searchDir -PassThru 6>$null)
+}
+
+function Clear-WorkCapture([string]$File) {
+    if ($File -and (Test-Path -LiteralPath $File)) { Remove-Item -LiteralPath $File -Confirm:$false -ErrorAction SilentlyContinue }
+}
+
+function Save-WorkCapture([string]$File) {
+    if (-not (Test-Path -LiteralPath $ScreenshotDir)) { New-Item -ItemType Directory -Path $ScreenshotDir | Out-Null }
+    $dest = Join-Path $ScreenshotDir (Split-Path $File -Leaf)
+    Move-Item -LiteralPath $File -Destination $dest
+    return $dest
+}
+
+function Get-RegionProp($A) {
+    $r = Get-Prop $A 'region' $null
+    if ($null -eq $r) { return $null }
+    foreach ($n in 'x', 'y', 'width', 'height') {
+        if ($null -eq (Get-Prop $r $n $null)) { throw 'region には x, y, width, height が必要です' }
+    }
+    return [pscustomobject]@{ X = [int]$r.x; Y = [int]$r.y; Width = [int]$r.width; Height = [int]$r.height }
+}
+
+# 撮影した画像を1回調べる。RowOk は、rowOf の行が1件に決まったか（指定がなければ $true）
+function Search-Capture($A, [string]$File) {
+    $findText = [string](Get-Prop $A 'findText' '')
+    $findTemplate = [string](Get-Prop $A 'findTemplate' '')
+    $rowOf = [string](Get-Prop $A 'rowOf' '')
+    $region = Get-RegionProp $A
+
+    $lines = @()
+    if ($findText -or $rowOf) { $lines = @(Get-OcrLine $File) }
+
+    if ($rowOf) {
+        $row = @(Find-ScreenText $lines $rowOf 'exact' | Where-Object { Test-InRegion $_ $region })
+        if ($row.Count -ne 1) { return @{ RowOk = $false; Hits = @() } }
+        # 行の文字の中心から上下に帯を取る。見本の高さが収まるようにする
+        $half = $row[0].Height * 1.5
+        if ($findTemplate) {
+            $img = [System.Drawing.Image]::FromFile((Resolve-Path -LiteralPath $findTemplate).ProviderPath)
+            try { $half = [Math]::Max($half, $img.Height * 0.75) } finally { $img.Dispose() }
+        }
+        $half = [int]$half
+        $center = $row[0].Y + [int]($row[0].Height / 2)
+        $band = [pscustomobject]@{ X = 0; Y = $center - $half; Width = 100000; Height = $half * 2 }
+        $region = Join-Region $band $region
+    }
+
+    if ($findTemplate) {
+        $hits = @(Find-ScreenTemplate $File $findTemplate $region ([double](Get-Prop $A 'minScore' 0.8)))
+    } else {
+        $hits = @(Find-ScreenText $lines $findText ([string](Get-Prop $A 'match' 'exact')) | Where-Object { Test-InRegion $_ $region })
+    }
+    return @{ RowOk = $true; Hits = $hits }
+}
+
+# 文字（findText）または見本の画像（findTemplate）を探し、件数を確かめる。
+# 結果は $Step に入れる（失敗したときも、件数と画像の場所を返せるように）。画面の文字は残さない。
+function Invoke-Find($A, $Step, [switch]$MustBeOne) {
+    if ([bool](Get-Prop $A 'findText' '') -eq [bool](Get-Prop $A 'findTemplate' '')) {
+        throw 'findText か findTemplate の、どちらか一方を指定してください'
+    }
+    $expect = if ($MustBeOne) { 1 } else { [int](Get-Prop $A 'expect' 1) }
+    $optional = (-not $MustBeOne) -and [bool](Get-Prop $A 'optional' $false)
+    $deadline = (Get-Date).AddMilliseconds([int](Get-Prop $A 'waitMs' 0))
+
+    $file = $null
+    try {
+        while ($true) {
+            $file = New-WorkCapture
+            $found = Search-Capture $A $file
+            $hits = @($found.Hits)
+            $ok = $found.RowOk -and $hits.Count -eq $expect
+            if ($ok -or (Get-Date) -ge $deadline) { break }
+            Clear-WorkCapture $file
+            $file = $null
+            Start-Sleep -Milliseconds 500
+        }
+
+        $Step.found = $ok
+        $Step.count = $hits.Count
+        if ($hits.Count -eq 1) {
+            foreach ($n in 'X', 'Y', 'Width', 'Height') { $Step[$n.ToLower()] = $hits[0].$n }
+            if ($null -ne $hits[0].PSObject.Properties['Score']) { $Step.score = $hits[0].Score }
+        } elseif ($hits.Count -gt 1) {
+            $Step.matches = @($hits | Select-Object -First 20 | ForEach-Object { "$($_.X),$($_.Y),$($_.Width),$($_.Height)" })
+        }
+        if (-not $ok -and -not $optional) {
+            $Step.file = Save-WorkCapture $file
+            if (-not $found.RowOk) { throw 'rowOf の行が1件に決まりません' }
+            throw "見つかった数が違います: $($hits.Count) 件（期待: $expect 件）"
+        }
+        if ($hits.Count -eq 1) { return $hits[0] }
+    } finally {
+        Clear-WorkCapture $file
+    }
+}
+
+function Invoke-FindClick($A, $Step) {
+    $hit = Invoke-Find $A $Step -MustBeOne
+    $click = [ordered]@{
+        x = $hit.X + [int]($hit.Width / 2) + [int](Get-Prop $A 'offsetX' 0)
+        y = $hit.Y + [int]($hit.Height / 2) + [int](Get-Prop $A 'offsetY' 0)
+    }
+    foreach ($n in 'button', 'double', 'holdMs', 'returnCursor') {
+        $v = Get-Prop $A $n $null
+        if ($null -ne $v) { $click[$n] = $v }
+    }
+    $info = Invoke-Click ([pscustomobject]$click)
+    $Step.clickX = $info.x
+    $Step.clickY = $info.y
+    $Step.retries = $info.retries
+}
+
+# 範囲の中の暗い画素を数える（入力欄が空かどうかなどの確認用）。
+# nearText を指定すると、region はその文字の左上からの相対位置になる
+function Invoke-Ink($A, $Step) {
+    $region = Get-RegionProp $A
+    if ($null -eq $region) { throw 'ink には region が必要です' }
+    $file = $null
+    $ok = $false
+    try {
+        $file = New-WorkCapture
+        $near = [string](Get-Prop $A 'nearText' '')
+        if ($near) {
+            $hits = @(Find-ScreenText @(Get-OcrLine $file) $near ([string](Get-Prop $A 'match' 'exact')))
+            if ($hits.Count -ne 1) { throw "nearText が1件に決まりません: $($hits.Count) 件" }
+            $region.X += $hits[0].X
+            $region.Y += $hits[0].Y
+        }
+        $gray = [ScreenSearchNative]::LoadGray($file)
+        if ($region.X -lt 0 -or $region.Y -lt 0 -or $region.X + $region.Width -gt $gray.GetLength(1) -or $region.Y + $region.Height -gt $gray.GetLength(0)) {
+            throw '調べる範囲が画面からはみ出しています'
+        }
+        $pixels = [ScreenSearchNative]::CountDark($gray, $region.X, $region.Y, $region.Width, $region.Height, [double](Get-Prop $A 'darkness' 90))
+        $Step.pixels = $pixels
+        $min = [int](Get-Prop $A 'min' 0)
+        $max = [int](Get-Prop $A 'max' ([int]::MaxValue))
+        if ($pixels -lt $min -or $pixels -gt $max) { throw "暗い画素の数が範囲外です: $pixels（最小: $min / 最大: $max）" }
+        $ok = $true
+    } finally {
+        if (-not $ok -and $file) { $Step.file = Save-WorkCapture $file }
+        Clear-WorkCapture $file
+    }
+}
+
+# フォーカスがある部品を UI Automation で調べる。名前や入力値そのものは返さない
+function Invoke-Focused($A, $Step) {
+    $window = [string](Get-Prop $A 'assertWindow' '')
+    if ($window) {
+        $title = ConvertTo-MatchText ([RemoteActionNative]::ForegroundTitle())
+        $Step.windowMatched = $title.Contains((ConvertTo-MatchText $window))
+        if (-not $Step.windowMatched) { throw '最前面のウィンドウが違います' }
+        # ウィンドウだけを確かめるときは、部品は調べない
+        if (-not (Get-Prop $A 'assertName' '') -and -not (Get-Prop $A 'assertType' '')) { return }
+    }
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $e = [System.Windows.Automation.AutomationElement]::FocusedElement
+    if ($null -eq $e) { throw 'フォーカスがある部品を取得できません' }
+    $type = $e.Current.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+    $Step.type = $type
+    $pattern = $null
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
+        $Step.empty = [string]::IsNullOrEmpty($pattern.Current.Value)
+    }
+    $name = [string](Get-Prop $A 'assertName' '')
+    if ($name) {
+        $actual = ConvertTo-MatchText ([string]$e.Current.Name)
+        $Step.nameMatched = $actual.Contains((ConvertTo-MatchText $name))
+        if (-not $Step.nameMatched) { throw 'フォーカスがある部品の名前が違います' }
+    }
+    $expectType = [string](Get-Prop $A 'assertType' '')
+    if ($expectType -and $expectType -ne $type) { throw "フォーカスがある部品の種類が違います: $type（期待: $expectType）" }
 }
 
 function Save-Result($Result) {
@@ -628,8 +834,12 @@ function Invoke-Request {
                         $step.csv = [string]$ocr.Csv
                         $step.count = [int]$ocr.Count
                     }
+                    'find' { [void](Invoke-Find $a $step) }
+                    'find_click' { Invoke-FindClick $a $step }
+                    'ink' { Invoke-Ink $a $step }
+                    'focused' { Invoke-Focused $a $step }
                     default {
-                        throw "不明なアクションです: '$name'（click / drag / type / key / wait / screenshot / ocr）"
+                        throw "不明なアクションです: '$name'（click / drag / type / key / wait / screenshot / ocr / find / find_click / ink / focused）"
                     }
                 }
                 $step.success = $true
@@ -697,6 +907,9 @@ $misses = 0
 $limit  = $FastCount + $SlowCount
 Write-Log "常駐開始 pid=$PID 速い=${FastIntervalMs}ms×$FastCount 遅い=${SlowIntervalMs}ms×$SlowCount"
 Remove-OldCapture (Read-Config).retentionDays
+# 前回、途中で終了して残った一時的な画像を消す
+Get-ChildItem -Path (Join-Path $searchDir 'screenshot_*.png') -File -ErrorAction SilentlyContinue |
+    Remove-Item -Confirm:$false -ErrorAction SilentlyContinue
 
 try {
     while ($true) {

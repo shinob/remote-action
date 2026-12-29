@@ -21,6 +21,8 @@ Session 0 からはログイン中のデスクトップ画面にアクセスで�
 | `Remote-Action.ps1` | タスクから起動される。しばらく常駐して指示ファイルを待ち、クリックや撮影を実際に行う |
 | `Take-Screenshot.ps1` | スクリーンショットの撮影処理（`Remote-Action.ps1` から呼ばれる） |
 | `Get-OcrCsv.ps1` | 画像の文字と座標を CSV に書き出す処理（`Remote-Action.ps1` から呼ばれる。単独でも使える） |
+| `Screen-Search.ps1` | 文字や見本の画像を探す関数群（`Remote-Action.ps1` と `Get-OcrCsv.ps1` から読み込まれる） |
+| `New-Template.ps1` | 撮影した画像を切り抜いて、見本の画像を作る |
 | `Take-Screenshot.md` | `Take-Screenshot.ps1` を単独で使うときの説明 |
 | `config.json` | 設定（画像の保持日数など。[設定](#設定configjson) を参照） |
 | `.gitignore` | `data\` と `screenshots\` を git の管理から外す |
@@ -185,6 +187,57 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 - 分かるのは文字の位置だけです。チェックの有無、フォーカスの位置、ボタンの範囲は分かりません
 - CSV には、画面に出ていた氏名や番号などが平文で残ります。画像と CSV は既定で30日を過ぎると自動で削除されますが（[設定](#設定configjson)）、早く消したいときは `screenshots\` から削除してください
 - Windows に日本語の OCR が入っている必要があります。`Get-OcrCsv.ps1` は Windows PowerShell 5.1 で動かしてください
+## 文字や見本の画像を探して操作する
+
+座標を指定する代わりに、画面の文字や見本の画像を探して操作します。撮影から照合、クリックまでを PC の中で行い、結果には座標や件数だけを返します（画面の文字は返しません）。ウィンドウの位置や画面の大きさが変わっても使えます。
+
+```powershell
+# 「保存する」が1か所に決まればクリックし、「保存しました」が出るまで最大10秒待つ
+.\Invoke-RemoteAction.ps1 -Json '{"actions":[
+  {"action":"find_click","findText":"保存する","waitMs":3000},
+  {"action":"find","findText":"保存しました","match":"contains","waitMs":10000}
+]}'
+
+# 「ファイルA」と同じ行にある、空のチェックボックスをクリックする
+.\Invoke-RemoteAction.ps1 -Json '{"actions":[
+  {"action":"find_click","findTemplate":"C:\\templates\\check_empty.png","rowOf":"ファイルA"}
+]}'
+```
+
+| action | 項目 | 説明 |
+|---|---|---|
+| `find` | `findText` | 探す文字。全角・半角の違いと空白の有無は無視する |
+| | `match` | `exact`（行全体が一致、既定）/ `contains`（一部が一致）/ `regex`（正規表現） |
+| | `findTemplate` | 見本の画像（PNG）のパス。`findText` とどちらか一方を指定する |
+| | `minScore` | 見本との一致度の下限（0〜1、既定 `0.8`） |
+| | `region` | 探す範囲 `{ x, y, width, height }`（画像上の座標） |
+| | `rowOf` | この文字と同じ高さだけを探す。文字は行全体の一致で、1件に決まる必要がある |
+| | `waitMs` | 期待する数になるまで待つ最大時間（ミリ秒、既定 0） |
+| | `expect` | 期待する数（既定 1）。`0` で「ないこと」を確かめる。違えば失敗し、残りの操作をしない |
+| | `optional` | `true` なら、数が違っても失敗にしない。結果の `found` で判断する |
+| `find_click` | `find` の項目 | 1件に決まったら、その中心をクリックする。0件や複数なら押さずに失敗する |
+| | `offsetX`, `offsetY` | 中心からずらす量 |
+| | `button`, `double`, `holdMs`, `returnCursor` | `click` と同じ |
+| `ink` | `region` | 暗い画素を数える範囲（必須）。入力欄が空かどうかの確認などに使う |
+| | `nearText`, `match` | 指定すると、`region` はこの文字の左上からの相対位置になる |
+| | `min`, `max` | 画素の数がこの範囲を外れたら失敗する |
+| | `darkness` | 暗いとみなす明るさの上限（0〜255、既定 90） |
+| `focused` | `assertWindow` | 最前面のウィンドウのタイトルに含まれる文字。違えば失敗する。文字入力の前に確かめると、別のウィンドウへの誤入力を防げる |
+| | `assertName`, `assertType` | フォーカスがある部品の名前（一部）と種類（`Edit`、`Button` など）。違えば失敗する。アプリによっては取得できない |
+
+- `find` / `find_click` の結果は `found`、`count`、1件のときは `x`, `y`, `width`, `height`（見本なら `score` も）、複数のときは `matches`（`x,y,幅,高さ`）です
+- 探すための画像は `data\work\` に置き、終わると消します。**失敗したときだけ** `screenshots\` に残し、結果の `file` に場所を返します
+- OCR は読み間違えることがあります。`TOP` が `T0P` になる、URL のハイフンが抜けるなどです。`regex` で許す場合は、別のものと取り違えないか確かめてください
+
+見本の画像は、撮影した画像から切り抜いて作ります。
+
+```powershell
+.\New-Template.ps1 -Path .\screenshots\screenshot_20260101_120000_000.png -X 100 -Y 200 -Width 27 -Height 27 -Out C:\templates\check_empty.png
+```
+
+- 見本は、**表示倍率と部品の大きさごとに**必要です。倍率が 100% の見本は、125% の画面では見つかりません
+- 周りに少し余白を入れ、氏名や番号などが写らないようにしてください
+
 ## 常駐の動き
 
 `Remote-Action.ps1` は、1つの指示を処理しても終了せず、次の指示を待ち続けます。
@@ -283,10 +336,11 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 | | `delayMs`, `returnCursor` | `click` と同じ |
 | `type` | `text` | 入力する文字列（必須。日本語可。改行は Enter、タブは Tab として送る） |
 | | `intervalMs` | 1文字ごとの間隔（ミリ秒、既定 10） |
-| `key` | `keys` | 押すキー。`Enter` `Tab` `Esc` `Backspace` `Delete` `Home` `End` `Up` `Down` `Left` `Right` `F1`〜`F12` `Space` や英数字1文字。`+` でつなぐと同時押し（`Ctrl+A` `Ctrl+S` `Shift+Tab` `Alt+F4` など） |
+| `key` | `keys` | 押すキー。`Enter` `Tab` `Esc` `Backspace` `Delete` `Home` `End` `Up` `Down` `Left` `Right` `F1`〜`F12` `Space` や英数字1文字。`+` でつなぐと同時押し（`Ctrl+A` `Ctrl+S` `Shift+Tab` `Alt+F4` など）。`ImeOff` / `ImeOn` で日本語入力をオフ / オンにする |
 | `wait` | `ms` | 待ち時間（ミリ秒、既定 1000） |
 | `screenshot` | `mode` | `All`（全モニター、既定）/ `Primary`（メインモニターのみ） |
 | `ocr` | `unit` | `Line`（行ごと、既定）/ `Word`（単語ごと）。常に全モニターを撮影する。結果は `file`（画像）、`csv`、`count`（件数） |
+| `find`, `find_click`, `ink`, `focused` | | [文字や見本の画像を探して操作する](#文字や見本の画像を探して操作する) を参照 |
 
 ## 結果（result.json）の例
 
@@ -324,7 +378,7 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 - 画像の範囲外の座標を指定すると、クリックせずにエラーになります
 - `click` は、カーソルが目的の位置へ移ったことを確かめてから押します。リモート接続中などでカーソルを動かせないときは、`cursorRetryCount` の回数まで再試行し、それでもだめならクリックせずにエラーになります（再試行した回数は結果の `retries` に入ります）。押している間にカーソルが動いたときもエラーになりますが、この場合はクリックが効いている可能性があるので、画面で確認してください
 - ドラッグがアプリに認識されないとき（選択されない、部品がつかめない など）は、`-Json` で `holdMs` を長くする、`durationMs` と `steps` を増やしてゆっくり動かす、を試してください。途中で失敗しても、マウスボタンは必ず離します
-- 文字は Unicode として直接送るので、日本語入力（IME）のオン・オフに関係なく、指定した文字がそのまま入ります。ただし、アプリによっては Unicode 入力を受け付けないことがあります
+- 文字は Unicode として直接送ります。ただし、日本語入力（IME）がオンだと、半角ハイフンとかなが変換待ちになり、ほかの文字が先に入ります（`a-b-c` が `abcーー`、`サーバーの設定` が `設定さーばーの` になるなど）。最初の Enter は、その確定に使われます。オフなら、全角の `ー` を含む日本語も確定なしでそのまま入るので、日本語を入力するときも、`key` で `ImeOff` を送ってから `type` を使ってください。`ImeOff` は、入力欄にフォーカスを移した後に送ります（先に送ると効かないことがあります）。アプリによっては Unicode 入力を受け付けないこともあります
 - キー入力は、その時点でフォーカスがあるウィンドウに送られます。クリックで目的の入力欄にフォーカスが移ったことを、スクリーンショットで確認してください
 - SSH から日本語を `-Text` で渡すと、文字コードの違いで文字化けすることがあります。その場合は、指示ファイル（UTF-8）を直接書いてください
 - `type` で入力した文字列は、ログ、`result.json`、`data\last-request.json` には文字数だけが残ります。ただし、`config.json` の `clearTypedText` を `false` にすると `last-request.json` に平文で残ります。また、処理されるまでの間は `request.json` に平文で書かれています

@@ -54,65 +54,15 @@ if (-not $OutCsv) { $OutCsv = [System.IO.Path]::ChangeExtension($imagePath, '.cs
 $OutCsv = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutCsv)
 if ($OutCsv -eq $imagePath) { throw "保存先が画像ファイルと同じです: $OutCsv" }
 
-# Windows ランタイムの型を読み込む
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
-$null = [Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime]
+. (Join-Path $PSScriptRoot 'Screen-Search.ps1')
 
-# 非同期の処理を、終わるまで待って結果を受け取る
-$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-} | Select-Object -First 1
-
-function Wait-Operation($Operation, [type]$ResultType) {
-    $task = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
-    $task.Wait()
-    $task.Result
-}
-
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new($Language))
-if ($null -eq $engine) {
-    throw "OCR の言語 '$Language' が使えません。Windows の「設定」で、言語と光学式文字認識の機能を追加してください"
-}
-
-$file = Wait-Operation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imagePath)) ([Windows.Storage.StorageFile])
-$stream = Wait-Operation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$bitmap = $null
-try {
-    $decoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-    $max = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension
-    if ($decoder.PixelWidth -gt $max -or $decoder.PixelHeight -gt $max) {
-        throw "画像が大きすぎて読み取れません: $($decoder.PixelWidth)x$($decoder.PixelHeight)（上限: 縦横それぞれ $max）"
-    }
-    $bitmap = Wait-Operation ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-    $result = Wait-Operation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-} finally {
-    if ($null -ne $bitmap) { $bitmap.Dispose() }
-    $stream.Dispose()
-}
-
-# 単語の四角形をすべて含む範囲を求める（OCR の行には座標がないため）
 function New-Row([string]$Text, $Words) {
-    $left = [double]::MaxValue; $top = [double]::MaxValue; $right = 0; $bottom = 0
-    foreach ($w in $Words) {
-        $r = $w.BoundingRect
-        $left   = [Math]::Min($left, $r.X)
-        $top    = [Math]::Min($top, $r.Y)
-        $right  = [Math]::Max($right, $r.X + $r.Width)
-        $bottom = [Math]::Max($bottom, $r.Y + $r.Height)
-    }
-    [pscustomobject]@{
-        Text = $Text; X = [int]$left; Y = [int]$top
-        Width = [int]($right - $left); Height = [int]($bottom - $top)
-    }
+    $b = Get-WordBounds $Words
+    [pscustomobject]@{ Text = $Text; X = $b.X; Y = $b.Y; Width = $b.Width; Height = $b.Height }
 }
 
-# Lines と Words は、一度パイプラインに流して1件ずつに分ける（そのまま foreach に渡すと分かれない）
-$rows = @($result.Lines | ForEach-Object { $_ } | ForEach-Object {
-    $words = @($_.Words | ForEach-Object { $_ })
+$rows = @(Get-OcrLine $imagePath $Language | ForEach-Object {
+    $words = $_.Words
     if ($Unit -eq 'Word') {
         foreach ($w in $words) { New-Row $w.Text @($w) }
     } else {

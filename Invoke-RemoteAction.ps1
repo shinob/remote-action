@@ -204,11 +204,17 @@ if (-not (Test-ResidentRunning)) {
 }
 $lastKick = Get-Date
 
-# 指示に含まれる待ち時間（wait の ms、click の delayMs と holdMs など）の合計を、待つ時間に上乗せする
+# 指示に含まれる待ち時間（wait の ms、click の delayMs と holdMs、find の waitMs など）の合計を、待つ時間に上乗せする
 $plannedMs = 0
 $plannedActions = @(if ($request.actions) { $request.actions } else { $request })
 foreach ($a in $plannedActions) {
     if ($a.action -eq 'wait') { $plannedMs += $(if ($null -ne $a.ms) { [int]$a.ms } else { 1000 }) }
+    if ($a.action -in 'find', 'find_click', 'ink') {
+        # 探す時間（撮影と読み取り）の目安
+        $plannedMs += 3000
+        if ($null -ne $a.waitMs) { $plannedMs += [int]$a.waitMs }
+        if ($null -ne $a.holdMs) { $plannedMs += [int]$a.holdMs }
+    }
     if ($a.action -eq 'click') {
         $clickHoldMs = $(if ($null -ne $a.holdMs) { [int]$a.holdMs } else { 80 })
         $plannedMs += $clickHoldMs * $(if ($a.double) { 2 } else { 1 })
