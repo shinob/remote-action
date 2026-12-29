@@ -1,7 +1,7 @@
-# Remote-Action の使い方（リモートからのクリック・文字入力・スクリーンショット）
+# Remote-Action の使い方（リモートからのクリック・文字入力・スクリーンショット・OCR）
 
 SSH や Claude Code から、ログイン中のデスクトップを操作するための仕組みです。
-指定した座標のマウスクリック、文字やキーの入力、スクリーンショットの撮影ができます。
+指定した座標のマウスクリック、文字やキーの入力、スクリーンショットの撮影、画面の文字の読み取り（OCR）ができます。
 
 ## なぜタスクスケジューラを使うのか
 
@@ -20,13 +20,15 @@ Session 0 からはログイン中のデスクトップ画面にアクセスで�
 | `Invoke-RemoteAction.ps1` | 呼び出し側（SSH / Claude Code）で使う。指示ファイルを作り、タスクを起動し、結果を表示する |
 | `Remote-Action.ps1` | タスクから起動される。しばらく常駐して指示ファイルを待ち、クリックや撮影を実際に行う |
 | `Take-Screenshot.ps1` | スクリーンショットの撮影処理（`Remote-Action.ps1` から呼ばれる） |
+| `Get-OcrCsv.ps1` | 画像の文字と座標を CSV に書き出す処理（`Remote-Action.ps1` から呼ばれる。単独でも使える） |
 | `Take-Screenshot.md` | `Take-Screenshot.ps1` を単独で使うときの説明 |
+| `config.json` | 設定（画像の保持日数など。[設定](#設定configjson) を参照） |
 | `.gitignore` | `data\` と `screenshots\` を git の管理から外す |
 | `data\request.json` | 指示ファイル。読み込まれると `last-request.json` に移動される |
 | `data\result.json` | 最後に実行した操作の結果 |
 | `data\remote-action.log` | 実行履歴（常駐の開始・終了も記録） |
 | `data\resident.lock` | 常駐中の目印。常駐プロセスが開いたままにしている |
-| `screenshots\` | 撮影した画像の保存先 |
+| `screenshots\` | 撮影した画像と、OCR の結果（CSV）の保存先 |
 
 `data\` と `screenshots\` は実行時に自動で作られます。入力した文字列や画面の画像が含まれるため、git では管理しません。
 
@@ -114,7 +116,7 @@ schtasks /Delete /TN "RemoteAction" /F
 3. `-ClearFirst` があれば Ctrl+A → Delete
 4. `-Text` の文字を入力
 5. `-PressEnter` があれば Enter
-6. `-Screenshot` があれば `-WaitMs` だけ待って撮影
+6. `-Screenshot` または `-Ocr` があれば `-WaitMs` だけ待って撮影（`-Ocr` は続けて文字を読み取る）
 
 Enter 以外のキー（Tab、Esc、Ctrl+S など）を押したいときは、`-Json` で `key` を指定します。
 
@@ -133,10 +135,56 @@ Enter 以外のキー（Tab、Esc、Ctrl+S など）を押したいときは、`
 | `-ClearFirst` | なし | 入力の前に Ctrl+A → Delete で既存の文字を消す |
 | `-PressEnter` | なし | 入力の後に Enter を押す |
 | `-Screenshot` | なし | スクリーンショットを撮る。ほかの操作と一緒に指定すると、最後に撮る |
-| `-WaitMs` | `1000` | 最後の操作からスクリーンショットまでの待ち時間（ミリ秒） |
+| `-Ocr` | なし | 最後に全モニターを撮影し、文字と座標を CSV に書き出す（[OCR](#画面の文字と座標を-csv-に書き出すocr) を参照）。画像も保存するので `-Screenshot` は不要 |
+| `-OcrUnit` | `Line` | CSV に書き出す単位。`Line`（行ごと）/ `Word`（単語ごと） |
+| `-WaitMs` | `1000` | 最後の操作から撮影（`-Screenshot` / `-Ocr`）までの待ち時間（ミリ秒） |
 | `-Json` | なし | 操作の並びを JSON で直接指定する（指定すると上のパラメーターは無視） |
 | `-TimeoutSec` | `30` | 結果を待つ最大秒数。指示に含まれる待ち時間（`wait` の `ms`、`click` の `delayMs` と `holdMs` など）の合計は自動で上乗せされる |
 
+## 画面の文字と座標を CSV に書き出す（OCR）
+
+Windows 標準の OCR で画面の文字を読み取り、文字列と座標を CSV に書き出します。処理は PC の中だけで行い、画像や文字を外部に送りません。
+
+```powershell
+# 今の画面を読み取る
+.\Invoke-RemoteAction.ps1 -Ocr
+
+# クリックして、1秒後の画面を読み取る
+.\Invoke-RemoteAction.ps1 -X 1858 -Y 228 -Ocr
+
+# 保存済みの画像を読み取る（タスクは不要。CSV は画像と同じ場所にできる）
+.\Get-OcrCsv.ps1 -Path .\screenshots\screenshot_20260101_120000_000.png
+```
+
+画像と CSV は、同じ名前（拡張子だけ違う）で `screenshots\` に保存されます。`result.json` とログに残るのは CSV の場所（`csv`）と件数（`count`）だけで、読み取った文字は残りません。
+
+```csv
+"Text","X","Y","Width","Height"
+"ファイル名","120","200","70","14"
+"保存する","400","300","56","14"
+```
+
+- `X`, `Y` は文字の範囲の左上です。`click` と同じ座標の基準なので、変換せずに使えます。クリックするときは中心（`X + Width / 2`, `Y + Height / 2`）を指定します
+- 既定は行ごとです。`-OcrUnit Word`（`Get-OcrCsv.ps1` では `-Unit Word`）で単語ごとになります。日本語は、ほぼ1文字ずつに分かれます
+- 行ごとの出力では、文字の間の空白を詰めます。英文の単語の間の空白もなくなります
+
+AI に渡す情報を減らすには、CSV 全体を読ませず、PC の中で探して必要な行だけを取り出します。
+
+```powershell
+$r = .\Invoke-RemoteAction.ps1 -Ocr | ConvertFrom-Json
+$hit = @(Import-Csv -LiteralPath $r.steps[-1].csv -Encoding UTF8 | Where-Object Text -eq '保存する')
+if ($hit.Count -ne 1) { throw "1件に決まりません: $($hit.Count) 件" }
+$x = [int]$hit[0].X + [int]([int]$hit[0].Width / 2)
+$y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
+.\Invoke-RemoteAction.ps1 -X $x -Y $y
+```
+
+注意点:
+
+- 読み間違いや読み落としがあります（例: 「請求」が「畴求」、「ダウンロード」が「タウンロ-ド」）。確からしさの値は得られないので、クリックの後に画面が想定どおり変わったかを確認してください
+- 分かるのは文字の位置だけです。チェックの有無、フォーカスの位置、ボタンの範囲は分かりません
+- CSV には、画面に出ていた氏名や番号などが平文で残ります。画像と CSV は既定で30日を過ぎると自動で削除されますが（[設定](#設定configjson)）、早く消したいときは `screenshots\` から削除してください
+- Windows に日本語の OCR が入っている必要があります。`Get-OcrCsv.ps1` は Windows PowerShell 5.1 で動かしてください
 ## 常駐の動き
 
 `Remote-Action.ps1` は、1つの指示を処理しても終了せず、次の指示を待ち続けます。
@@ -168,6 +216,36 @@ Enter 以外のキー（Tab、Esc、Ctrl+S など）を押したいときは、`
 | `-SlowIntervalMs` | `10000` | 遅いモードの確認間隔（ミリ秒） |
 | `-SlowCount` | `10` | 遅いモードで、続けて何回指示がなければ終了するか |
 | `-Once` | なし | 常駐せず、1つの指示を処理して終了する（以前の動き） |
+| `-ConfigPath` | `config.json` | 設定ファイルの場所 |
+
+## 設定（config.json）
+
+`config.json` で次の項目を変えられます。指示のたびに読み直すので、変更後にタスクを登録し直す必要はありません（`retentionDays` は、次に常駐が始まったときに反映されます）。
+
+```json
+{
+  "retentionDays": 30,
+  "cursorRetryCount": 5,
+  "requestExpireSec": 60,
+  "clearTypedText": true
+}
+```
+
+| 項目 | 既定値 | 範囲 | 説明 |
+|---|---|---|---|
+| `retentionDays` | `30` | 0〜36500 | `screenshots\` の画像と CSV を残す日数。`0` で自動削除をしない |
+| `cursorRetryCount` | `5` | 0〜20 | `click` でカーソルを動かせなかったときに再試行する回数。まだ押していないときだけ再試行する |
+| `requestExpireSec` | `60` | 0〜86400 | 指示ファイルが書かれてからこの秒数を過ぎていたら、実行せずにエラーにする。`0` で期限なし |
+| `clearTypedText` | `true` | `true` / `false` | `last-request.json` に残る入力文字（`text`）を文字数に置き換える |
+
+- ファイルや項目がないときは既定値を使います。値が不正なときは、ログに警告を残して既定値を使います。ただし `retentionDays` が不正なときや、ファイル全体を読み取れないときは、自動削除をしません
+
+自動削除について:
+
+- 常駐の開始時に1回だけ行います。`remote-action` を使わない間は、日数を過ぎても残ります（`-Once` でも行いません）
+- 対象は `screenshots\` の直下にある `screenshot_日時.png`（`jpg` / `bmp` / `csv` も）だけで、日数は更新日時で数えます。サブフォルダー、名前の形式が違うファイル、`data\`、別の場所に保存したファイルは削除しません
+- **ごみ箱には入らず、元に戻せません。** 残したいファイルは、別の場所へ移すか名前を変えてください
+- 削除した件数は `data\remote-action.log` に残ります
 
 ## 指示ファイル（request.json）の書式
 
@@ -208,6 +286,7 @@ Enter 以外のキー（Tab、Esc、Ctrl+S など）を押したいときは、`
 | `key` | `keys` | 押すキー。`Enter` `Tab` `Esc` `Backspace` `Delete` `Home` `End` `Up` `Down` `Left` `Right` `F1`〜`F12` `Space` や英数字1文字。`+` でつなぐと同時押し（`Ctrl+A` `Ctrl+S` `Shift+Tab` `Alt+F4` など） |
 | `wait` | `ms` | 待ち時間（ミリ秒、既定 1000） |
 | `screenshot` | `mode` | `All`（全モニター、既定）/ `Primary`（メインモニターのみ） |
+| `ocr` | `unit` | `Line`（行ごと、既定）/ `Word`（単語ごと）。常に全モニターを撮影する。結果は `file`（画像）、`csv`、`count`（件数） |
 
 ## 結果（result.json）の例
 
@@ -219,7 +298,7 @@ Enter 以外のキー（Tab、Esc、Ctrl+S など）を押したいときは、`
   "finishedAt": "2026-11-15T15:40:01.300+09:00",
   "error": null,
   "steps": [
-    { "action": "click", "success": true, "x": 1858, "y": 228, "screenX": 1858, "screenY": 228, "button": "left", "double": false, "holdMs": 80 },
+    { "action": "click", "success": true, "x": 1858, "y": 228, "screenX": 1858, "screenY": 228, "button": "left", "double": false, "holdMs": 80, "retries": 0 },
     { "action": "wait", "success": true, "ms": 1000 },
     { "action": "screenshot", "success": true, "file": "<配置先>\\screenshots\\screenshot_….png" }
   ]
@@ -243,12 +322,12 @@ Enter 以外のキー（Tab、Esc、Ctrl+S など）を押したいときは、`
 - **管理者権限で動いているウィンドウ**はクリックできません（Windows のセキュリティ機能 UIPI による制限）
 - ウィンドウの位置や大きさが変わると、同じ座標でも別の場所をクリックしてしまいます。クリックの直前にスクリーンショットで位置を確認してください
 - 画像の範囲外の座標を指定すると、クリックせずにエラーになります
-- `click` は、カーソルが目的の位置へ移ったことを確かめてから押します。リモート接続中などでカーソルを動かせないときは、クリックせずにエラーになります。押している間にカーソルが動いたときもエラーになりますが、この場合はクリックが効いている可能性があるので、画面で確認してください
+- `click` は、カーソルが目的の位置へ移ったことを確かめてから押します。リモート接続中などでカーソルを動かせないときは、`cursorRetryCount` の回数まで再試行し、それでもだめならクリックせずにエラーになります（再試行した回数は結果の `retries` に入ります）。押している間にカーソルが動いたときもエラーになりますが、この場合はクリックが効いている可能性があるので、画面で確認してください
 - ドラッグがアプリに認識されないとき（選択されない、部品がつかめない など）は、`-Json` で `holdMs` を長くする、`durationMs` と `steps` を増やしてゆっくり動かす、を試してください。途中で失敗しても、マウスボタンは必ず離します
 - 文字は Unicode として直接送るので、日本語入力（IME）のオン・オフに関係なく、指定した文字がそのまま入ります。ただし、アプリによっては Unicode 入力を受け付けないことがあります
 - キー入力は、その時点でフォーカスがあるウィンドウに送られます。クリックで目的の入力欄にフォーカスが移ったことを、スクリーンショットで確認してください
 - SSH から日本語を `-Text` で渡すと、文字コードの違いで文字化けすることがあります。その場合は、指示ファイル（UTF-8）を直接書いてください
-- **`type` で入力した文字列は `data\last-request.json` に平文で残ります**（ログと `result.json` には文字数だけが残ります）。パスワードなど人に見られて困る文字列を入力したときは、実行後に `last-request.json` を削除してください
+- `type` で入力した文字列は、ログ、`result.json`、`data\last-request.json` には文字数だけが残ります。ただし、`config.json` の `clearTypedText` を `false` にすると `last-request.json` に平文で残ります。また、処理されるまでの間は `request.json` に平文で書かれています
 - `type` の入力にかかる時間（文字数 × `intervalMs`）は、結果を待つ時間に上乗せされません。数百文字を超える入力では `-TimeoutSec` を延ばしてください
 - `key` の `keys` では `+` を区切りに使うため、`+` キーそのものは指定できません。`+` を入力したいときは `type` を使います
 - **メニュー・ドロップダウン・右クリックメニューは、できるだけ開く操作と選ぶ操作を1回の指示（`-Json`）にまとめてください。** 常駐中なら、開いたメニューは次の指示まで開いたままです（FreeCAD のメニューで確認）。ただし、止まっている状態からタスクを起動するときは PowerShell の起動でアプリのフォーカスが外れ、開いたメニューが閉じます（OpenPLC Editor の Device 選択、ラダーの部品メニューなどで確認）。項目の上にマウスが動いてからでないと選択を受け付けないものは、見出しなど項目以外の場所を一度クリックしてから項目をクリックします

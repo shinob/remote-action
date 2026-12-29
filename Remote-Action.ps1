@@ -31,9 +31,17 @@
       key        keys: "Enter" "Tab" "Esc" "Ctrl+A" "Shift+Tab" などのキー指定
       wait       ms: 待ち時間（既定 1000）
       screenshot mode: All|Primary（既定 All）
+      ocr        全モニターを撮影し、文字と座標を CSV に書き出す（PC の中だけで処理する）
+                 unit: Line|Word（既定 Line）
 
     実行結果は result.json に、履歴は remote-action.log に書き出します。
     読み込んだ request.json は二重実行を防ぐため last-request.json に移動します。
+
+    設定（config.json。指示のたびに読み直す）:
+      retentionDays    screenshots の画像と CSV を残す日数。常駐の開始時に古いものを削除する（既定 30。0 で削除しない）
+      cursorRetryCount カーソルを動かせず、まだ押していないときに再試行する回数（既定 5）
+      requestExpireSec 書かれてからこの秒数を過ぎた指示は実行しない（既定 60。0 で無効）
+      clearTypedText   last-request.json に残る入力文字を伏せる（既定 true）
 
     常駐:
       起動すると、すぐには終了せず次の request.json を待ち続けます（起動とフォーカス移動の待ちをなくすため）。
@@ -47,6 +55,7 @@
 param(
     [string]$RequestPath = (Join-Path $PSScriptRoot 'data\request.json'),
     [string]$ScreenshotDir = (Join-Path $PSScriptRoot 'screenshots'),
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'config.json'),
 
     # 1回だけ処理して終了する（常駐しない）
     [switch]$Once,
@@ -66,6 +75,7 @@ $lastRequestPath = Join-Path $workDir 'last-request.json'
 $logPath         = Join-Path $workDir 'remote-action.log'
 $lockPath        = Join-Path $workDir 'resident.lock'
 $screenshotScript = Join-Path $PSScriptRoot 'Take-Screenshot.ps1'
+$ocrScript        = Join-Path $PSScriptRoot 'Get-OcrCsv.ps1'
 
 if (-not (Test-Path $workDir)) {
     New-Item -ItemType Directory -Path $workDir | Out-Null
@@ -194,6 +204,102 @@ function Write-Log([string]$Message) {
     $line | Out-File -FilePath $logPath -Append -Encoding utf8
 }
 
+# 設定ファイル（config.json）の既定値と範囲
+$configDefaults = [ordered]@{ retentionDays = 30; cursorRetryCount = 5; requestExpireSec = 60; clearTypedText = $true }
+$configMax      = @{ retentionDays = 36500; cursorRetryCount = 20; requestExpireSec = 86400 }
+$script:LastConfigWarning = ''
+
+# 設定を読み込む。ファイルや項目がなければ既定値を使う。
+# 不正な値も既定値にするが、retentionDays だけは $null（自動削除をしない）にする。
+function Read-Config {
+    $config = @{}
+    foreach ($k in $configDefaults.Keys) { $config[$k] = $configDefaults[$k] }
+    $warnings = @()
+
+    if (Test-Path -LiteralPath $ConfigPath) {
+        $json = $null
+        try {
+            $json = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        } catch { }
+        if ($json -isnot [System.Management.Automation.PSCustomObject]) {
+            $warnings += '設定ファイルを読み取れません。自動削除はせず、ほかは既定値を使います'
+            $config.retentionDays = $null
+        } else {
+            foreach ($p in $json.PSObject.Properties) {
+                $k = $p.Name
+                if (-not $configDefaults.Contains($k)) {
+                    $warnings += "不明な設定項目です: $k"
+                    continue
+                }
+                $valid = if ($k -eq 'clearTypedText') {
+                    $p.Value -is [bool]
+                } else {
+                    ($p.Value -is [int] -or $p.Value -is [long]) -and $p.Value -ge 0 -and $p.Value -le $configMax[$k]
+                }
+                if ($valid) {
+                    $config[$k] = $p.Value
+                } elseif ($k -eq 'retentionDays') {
+                    $warnings += "$k の値が不正です。自動削除はしません"
+                    $config[$k] = $null
+                } else {
+                    $warnings += "$k の値が不正です。既定値（$($configDefaults[$k])）を使います"
+                }
+            }
+        }
+    }
+
+    # 指示のたびに読むので、同じ警告は繰り返し記録しない
+    $text = $warnings -join ' / '
+    if ($text -and $text -ne $script:LastConfigWarning) { Write-Log "設定の警告: $text" }
+    $script:LastConfigWarning = $text
+    return $config
+}
+
+# 保持日数を過ぎた画像と CSV を削除する。失敗しても操作は続ける
+function Remove-OldCapture($Days) {
+    if ($null -eq $Days -or $Days -le 0 -or -not (Test-Path -LiteralPath $ScreenshotDir)) { return }
+    $limit = (Get-Date).AddDays(-$Days)
+    $deleted = 0; $failed = 0
+    try {
+        # Take-Screenshot.ps1 が付ける名前のファイルだけを対象にする（サブフォルダーは見ない）
+        $old = @(Get-ChildItem -LiteralPath $ScreenshotDir -File | Where-Object {
+            $_.Name -match '^screenshot_\d{8}_\d{6}_\d{3}\.(png|jpg|bmp|csv)$' -and $_.LastWriteTime -lt $limit
+        })
+        foreach ($f in $old) {
+            try { Remove-Item -LiteralPath $f.FullName -Confirm:$false; $deleted++ } catch { $failed++ }
+        }
+    } catch {
+        Write-Log "自動削除のエラー: $($_.Exception.Message)"
+    }
+    if ($deleted -or $failed) { Write-Log "自動削除: ${Days}日を過ぎたファイル 削除=$deleted 失敗=$failed" }
+}
+
+# last-request.json に残る入力文字（text）を文字数に置き換える。$Raw が JSON でなければ中身を残さない
+function Hide-TypedText([string]$Raw) {
+    try {
+        try {
+            $copy = $Raw | ConvertFrom-Json
+            $items = @(if ($copy.PSObject.Properties.Name -contains 'actions') { $copy.actions } else { $copy })
+            $hidden = $false
+            foreach ($a in $items) {
+                if ($null -ne $a -and $a.PSObject.Properties.Name -contains 'text') {
+                    $a.text = "（$(([string]$a.text).Length) 文字）"
+                    $hidden = $true
+                }
+            }
+            if (-not $hidden) { return }
+            $safe = $copy | ConvertTo-Json -Depth 5
+        } catch {
+            $safe = '{ "note": "JSON として読み取れない指示だったため、中身を残していません" }'
+        }
+        $safe | Out-File -LiteralPath $lastRequestPath -Encoding utf8
+    } catch {
+        # 書き換えられないときは、平文を残さないようにファイルごと消す
+        Write-Log "last-request.json を書き換えられないため削除します: $($_.Exception.Message)"
+        Remove-Item -LiteralPath $lastRequestPath -Force -Confirm:$false
+    }
+}
+
 function Get-Prop($Obj, [string]$Name, $Default) {
     if ($Obj.PSObject.Properties.Name -contains $Name -and $null -ne $Obj.$Name) {
         return $Obj.$Name
@@ -279,7 +385,19 @@ function Invoke-Click($A) {
 
     $original = [System.Windows.Forms.Cursor]::Position
 
-    Move-CursorVerified $x $y
+    # 押す前の失敗だけを再試行する。押した後の失敗は、二重クリックになるおそれがあるので再試行しない
+    $maxRetries = [int]$script:Config.cursorRetryCount
+    $retries = 0
+    while ($true) {
+        try {
+            Move-CursorVerified $x $y
+            break
+        } catch {
+            if ($retries -ge $maxRetries) { throw }
+            $retries++
+            Start-Sleep -Milliseconds 300
+        }
+    }
 
     $flags = $buttonFlags[$button]
     Send-Click $flags $holdMs
@@ -297,7 +415,7 @@ function Invoke-Click($A) {
         [void][RemoteActionNative]::SetCursorPos($original.X, $original.Y)
     }
 
-    return [ordered]@{ x = $imgX; y = $imgY; screenX = $x; screenY = $y; button = $button; double = $double; holdMs = $holdMs }
+    return [ordered]@{ x = $imgX; y = $imgY; screenX = $x; screenY = $y; button = $button; double = $double; holdMs = $holdMs; retries = $retries }
 }
 
 function Invoke-Drag($A) {
@@ -438,16 +556,31 @@ function Invoke-Request {
     $topError  = $null
 
     try {
+        $script:Config = Read-Config
         if (-not (Test-Path $RequestPath)) {
             throw "指示ファイルがありません: $RequestPath"
         }
 
-        $raw = Get-Content -Path $RequestPath -Raw -Encoding UTF8
-        # 二重実行を防ぐため、読み込んだらすぐに移動する
+        # 二重実行を防ぐため、先に移動してから読み込む（更新日時は、移動しても書かれたときのまま）
         Move-Item -Path $RequestPath -Destination $lastRequestPath -Force
+        $raw       = Get-Content -Path $lastRequestPath -Raw -Encoding UTF8
+        $writtenAt = (Get-Item -LiteralPath $lastRequestPath).LastWriteTime
+        if ($script:Config.clearTypedText) { Hide-TypedText $raw }
 
-        $request   = $raw | ConvertFrom-Json
+        try {
+            $request = $raw | ConvertFrom-Json
+        } catch {
+            # 元のエラーには指示の全文が入ることがあるので、そのまま記録しない
+            throw '指示ファイルを JSON として読み取れません'
+        }
         $requestId = Get-Prop $request 'id' $null
+
+        # 時間切れになった指示が残っていて、後から実行されるのを防ぐ
+        $ageSec = [int]($startedAt - $writtenAt).TotalSeconds
+        $expireSec = $script:Config.requestExpireSec
+        if ($expireSec -gt 0 -and $ageSec -gt $expireSec) {
+            throw "指示が古いため実行しませんでした（$ageSec 秒前に作成。期限: $expireSec 秒）"
+        }
         # 全体を @() で囲む（if 式の結果は要素1つの配列が単一の値に展開され、Count が取れなくなるため）
         $actions   = @(if ($request.PSObject.Properties.Name -contains 'actions') { $request.actions } else { $request })
 
@@ -485,8 +618,18 @@ function Invoke-Request {
                         $file = & $screenshotScript -Mode $mode -OutDir $ScreenshotDir -PassThru
                         $step.file = [string]$file
                     }
+                    'ocr' {
+                        $unit = [string](Get-Prop $a 'unit' 'Line')
+                        # CSV の座標をそのままクリックに使えるように、必ず全モニターを撮影する
+                        $file = [string](& $screenshotScript -Mode All -OutDir $ScreenshotDir -PassThru)
+                        $step.file = $file
+                        $ocr = & $ocrScript -Path $file -Unit $unit -PassThru
+                        # 読み取った文字は結果やログに残さず、CSV の場所と件数だけを返す
+                        $step.csv = [string]$ocr.Csv
+                        $step.count = [int]$ocr.Count
+                    }
                     default {
-                        throw "不明なアクションです: '$name'（click / drag / type / key / wait / screenshot）"
+                        throw "不明なアクションです: '$name'（click / drag / type / key / wait / screenshot / ocr）"
                     }
                 }
                 $step.success = $true
@@ -553,6 +696,7 @@ $changeTypes = [System.IO.WatcherChangeTypes]::Created -bor [System.IO.WatcherCh
 $misses = 0
 $limit  = $FastCount + $SlowCount
 Write-Log "常駐開始 pid=$PID 速い=${FastIntervalMs}ms×$FastCount 遅い=${SlowIntervalMs}ms×$SlowCount"
+Remove-OldCapture (Read-Config).retentionDays
 
 try {
     while ($true) {

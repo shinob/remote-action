@@ -1,0 +1,6 @@
+{
+  "retentionDays": 30,
+  "cursorRetryCount": 5,
+  "requestExpireSec": 60,
+  "clearTypedText": true
+}

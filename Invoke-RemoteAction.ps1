@@ -31,6 +31,10 @@
     .\Invoke-RemoteAction.ps1 -X 700 -Y 147 -ClearFirst -Text "サンプル" -PressEnter -Screenshot
 
 .EXAMPLE
+    # 画面の文字と座標を CSV に書き出す（結果には CSV の場所と件数だけが入る）
+    .\Invoke-RemoteAction.ps1 -Ocr
+
+.EXAMPLE
     # JSON で操作の並びを直接指定する
     .\Invoke-RemoteAction.ps1 -Json '{"actions":[{"action":"click","x":100,"y":200},{"action":"wait","ms":500},{"action":"screenshot"}]}'
 #>
@@ -67,7 +71,14 @@ param(
     # クリックの後（クリックしない場合は単独で）スクリーンショットを撮る
     [switch]$Screenshot,
 
-    # クリックからスクリーンショットまでの待ち時間（ミリ秒）
+    # 最後に画面を撮影し、文字と座標を CSV に書き出す（画像も保存するので、-Screenshot は不要）
+    [switch]$Ocr,
+
+    # CSV に書き出す単位（Line: 行ごと / Word: 単語ごと）
+    [ValidateSet('Line', 'Word')]
+    [string]$OcrUnit = 'Line',
+
+    # 最後の操作から撮影（-Screenshot / -Ocr）までの待ち時間（ミリ秒）
     [int]$WaitMs = 1000,
 
     # 操作の並びを JSON で直接指定する（指定すると上のパラメーターは無視）
@@ -167,14 +178,17 @@ if ($Json) {
     if ($PressEnter) {
         $actions += [ordered]@{ action = 'key'; keys = 'Enter' }
     }
-    if ($Screenshot -and $actions.Count -gt 0) {
+    if (($Screenshot -or $Ocr) -and $actions.Count -gt 0) {
         $actions += [ordered]@{ action = 'wait'; ms = $WaitMs }
     }
-    if ($Screenshot) {
+    if ($Ocr) {
+        # ocr は画像も保存するので、screenshot は重ねて行わない
+        $actions += [ordered]@{ action = 'ocr'; unit = $OcrUnit }
+    } elseif ($Screenshot) {
         $actions += [ordered]@{ action = 'screenshot' }
     }
     if ($actions.Count -eq 0) {
-        throw '操作がありません。-X/-Y（-ToX/-ToY）、-Text、-Screenshot、-Json のいずれかを指定してください'
+        throw '操作がありません。-X/-Y（-ToX/-ToY）、-Text、-Screenshot、-Ocr、-Json のいずれかを指定してください'
     }
     $request = [ordered]@{ id = $id; actions = $actions }
 }
