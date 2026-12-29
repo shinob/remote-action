@@ -9,7 +9,7 @@ SSH（Windows の OpenSSH サーバー）や Claude Code から実行したコ�
 Session 0 からはログイン中のデスクトップ画面にアクセスできないため、クリックも撮影もできません。
 
 そこで、ログイン中ユーザーの画面上で動くタスク（`/IT` 付き）を登録しておきます。
-操作の内容は **指示ファイル（request.json）** で渡します（方法 A）。
+操作の内容は **指示ファイル（request.json）** で渡します。
 `schtasks /Run` では実行のたびに引数を渡せないためです。
 
 ## ファイル構成
@@ -25,14 +25,15 @@ Session 0 からはログイン中のデスクトップ画面にアクセスで�
 | `New-Template.ps1` | 撮影した画像を切り抜いて、見本の画像を作る |
 | `Take-Screenshot.md` | `Take-Screenshot.ps1` を単独で使うときの説明 |
 | `config.json` | 設定（画像の保持日数など。[設定](#設定configjson) を参照） |
-| `.gitignore` | `data\` と `screenshots\` を git の管理から外す |
+| `.gitignore` | `data\`、`screenshots\`、`templates\` を git の管理から外す |
 | `data\request.json` | 指示ファイル。読み込まれると `last-request.json` に移動される |
 | `data\result.json` | 最後に実行した操作の結果 |
 | `data\remote-action.log` | 実行履歴（常駐の開始・終了も記録） |
 | `data\resident.lock` | 常駐中の目印。常駐プロセスが開いたままにしている |
 | `screenshots\` | 撮影した画像と、OCR の結果（CSV）の保存先 |
+| `templates\` | 見本の画像の保存先（`New-Template.ps1` で名前だけを指定したとき） |
 
-`data\` と `screenshots\` は実行時に自動で作られます。入力した文字列や画面の画像が含まれるため、git では管理しません。
+`data\` と `screenshots\` は実行時に、`templates\` は見本を保存したときに自動で作られます。入力した文字列や画面の画像が含まれるため、git では管理しません。
 
 以下の説明に出てくる `<配置先>` は、このフォルダー（スクリプト一式）を置いた場所の絶対パスに置き換えてください（例: `C:\Tools\remote-action`）。
 
@@ -111,6 +112,18 @@ schtasks /Delete /TN "RemoteAction" /F
 .\Invoke-RemoteAction.ps1 -Text "abc" -PressEnter
 ```
 
+`-Text` は日本語入力（IME）をオフにしません。IME がオンだと文字が崩れることがあるので（[注意点](#注意点) を参照）、オンのおそれがあるときは `-Json` を使い、入力欄に移った後、`type` の前に `ImeOff` を送ってください。
+
+```powershell
+.\Invoke-RemoteAction.ps1 -Json '{"actions":[
+  {"action":"click","x":700,"y":147},
+  {"action":"wait","ms":300},
+  {"action":"key","keys":"ImeOff"},
+  {"action":"wait","ms":300},
+  {"action":"type","text":"サンプル"}
+]}'
+```
+
 `-X`/`-Y` と `-Text` を両方指定すると、次の順に実行します。
 
 1. クリック
@@ -187,6 +200,7 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 - 分かるのは文字の位置だけです。チェックの有無、フォーカスの位置、ボタンの範囲は分かりません
 - CSV には、画面に出ていた氏名や番号などが平文で残ります。画像と CSV は既定で30日を過ぎると自動で削除されますが（[設定](#設定configjson)）、早く消したいときは `screenshots\` から削除してください
 - Windows に日本語の OCR が入っている必要があります。`Get-OcrCsv.ps1` は Windows PowerShell 5.1 で動かしてください
+
 ## 文字や見本の画像を探して操作する
 
 座標を指定する代わりに、画面の文字や見本の画像を探して操作します。撮影から照合、クリックまでを PC の中で行い、結果には座標や件数だけを返します（画面の文字は返しません）。ウィンドウの位置や画面の大きさが変わっても使えます。
@@ -200,7 +214,7 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 
 # 「ファイルA」と同じ行にある、空のチェックボックスをクリックする
 .\Invoke-RemoteAction.ps1 -Json '{"actions":[
-  {"action":"find_click","findTemplate":"C:\\templates\\check_empty.png","rowOf":"ファイルA"}
+  {"action":"find_click","findTemplate":"check_empty.png","rowOf":"ファイルA"}
 ]}'
 ```
 
@@ -208,7 +222,7 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 |---|---|---|
 | `find` | `findText` | 探す文字。全角・半角の違いと空白の有無は無視する |
 | | `match` | `exact`（行全体が一致、既定）/ `contains`（一部が一致）/ `regex`（正規表現） |
-| | `findTemplate` | 見本の画像（PNG）のパス。`findText` とどちらか一方を指定する |
+| | `findTemplate` | 見本の画像（PNG）。ファイル名だけなら `templates\` から探す。別の場所なら絶対パスで指定する。`findText` とどちらか一方を指定する |
 | | `minScore` | 見本との一致度の下限（0〜1、既定 `0.8`） |
 | | `region` | 探す範囲 `{ x, y, width, height }`（画像上の座標） |
 | | `rowOf` | この文字と同じ高さだけを探す。文字は行全体の一致で、1件に決まる必要がある |
@@ -232,9 +246,11 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
 見本の画像は、撮影した画像から切り抜いて作ります。
 
 ```powershell
-.\New-Template.ps1 -Path .\screenshots\screenshot_20260101_120000_000.png -X 100 -Y 200 -Width 27 -Height 27 -Out C:\templates\check_empty.png
+.\New-Template.ps1 -Path .\screenshots\screenshot_20260101_120000_000.png -X 100 -Y 200 -Width 27 -Height 27 -Out check_empty.png
 ```
 
+- `-Out` と `findTemplate` にファイル名だけを指定すると、`templates\` フォルダーを使います（なければ自動で作られます）。別の場所に置くときは、絶対パスで指定してください
+- `templates\` は、実際の画面の一部が含まれるため、git では管理しません。自動削除の対象にもなりません
 - 見本は、**表示倍率と部品の大きさごとに**必要です。倍率が 100% の見本は、125% の画面では見つかりません
 - 周りに少し余白を入れ、氏名や番号などが写らないようにしてください
 
@@ -309,6 +325,8 @@ $y = [int]$hit[0].Y + [int]([int]$hit[0].Height / 2)
   "id": "任意の識別子",
   "actions": [
     { "action": "click", "x": 700, "y": 147 },
+    { "action": "wait", "ms": 300 },
+    { "action": "key", "keys": "ImeOff" },
     { "action": "wait", "ms": 300 },
     { "action": "key", "keys": "Ctrl+A" },
     { "action": "type", "text": "サンプル" },

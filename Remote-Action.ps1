@@ -36,7 +36,7 @@
                  unit: Line|Word（既定 Line）
       find       画面から文字か見本の画像を探し、見つかった数を確かめる（違えば失敗し、残りの操作をしない）
                  findText: 探す文字 / match: exact|contains|regex（既定 exact。全角・半角と空白の違いは無視）
-                 findTemplate: 見本の画像（PNG）のパス / minScore: 一致度の下限（既定 0.8）
+                 findTemplate: 見本の画像（PNG）のパス。名前だけなら templates フォルダーから探す / minScore: 一致度の下限（既定 0.8）
                  region: 探す範囲 { x, y, width, height } / rowOf: この文字と同じ高さだけを探す
                  waitMs: 見つかるまで待つ時間（既定 0） / expect: 期待する数（既定 1）
                  optional: true なら、数が違っても失敗にしない（結果の found で分かる）
@@ -90,6 +90,7 @@ $lockPath        = Join-Path $workDir 'resident.lock'
 $screenshotScript = Join-Path $PSScriptRoot 'Take-Screenshot.ps1'
 $ocrScript        = Join-Path $PSScriptRoot 'Get-OcrCsv.ps1'
 $searchDir        = Join-Path $workDir 'work'
+$templateDir      = Join-Path $PSScriptRoot 'templates'
 . (Join-Path $PSScriptRoot 'Screen-Search.ps1')
 
 if (-not (Test-Path $workDir)) {
@@ -595,10 +596,16 @@ function Get-RegionProp($A) {
     return [pscustomobject]@{ X = [int]$r.x; Y = [int]$r.y; Width = [int]$r.width; Height = [int]$r.height }
 }
 
+# 見本の画像の指定が名前だけなら、templates フォルダーのファイルとみなす
+function Resolve-TemplatePath([string]$Path) {
+    if ($Path -and $Path -notmatch '[\\/:]') { return (Join-Path $templateDir $Path) }
+    return $Path
+}
+
 # 撮影した画像を1回調べる。RowOk は、rowOf の行が1件に決まったか（指定がなければ $true）
 function Search-Capture($A, [string]$File) {
     $findText = [string](Get-Prop $A 'findText' '')
-    $findTemplate = [string](Get-Prop $A 'findTemplate' '')
+    $findTemplate = Resolve-TemplatePath ([string](Get-Prop $A 'findTemplate' ''))
     $rowOf = [string](Get-Prop $A 'rowOf' '')
     $region = Get-RegionProp $A
 

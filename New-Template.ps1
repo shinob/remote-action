@@ -5,9 +5,11 @@
 .DESCRIPTION
     見本は、探すときと同じ表示倍率の画面から作ってください。
     氏名や番号などが写らないように、必要な部分だけを切り抜いてください。
+    -Out にファイル名だけを指定すると、このスクリプトと同じ場所の templates フォルダーに保存します。
+    find / find_click の findTemplate にも、同じ名前だけを指定できます。
 
 .EXAMPLE
-    .\New-Template.ps1 -Path .\screenshots\screenshot_20260101_120000_000.png -X 100 -Y 200 -Width 27 -Height 27 -Out C:\temp\check.png
+    .\New-Template.ps1 -Path .\screenshots\screenshot_20260101_120000_000.png -X 100 -Y 200 -Width 27 -Height 27 -Out check_empty.png
 #>
 param(
     [Parameter(Mandatory)][string]$Path,
@@ -16,7 +18,7 @@ param(
     [Parameter(Mandatory)][ValidateRange(4, 2000)][int]$Width,
     [Parameter(Mandatory)][ValidateRange(4, 2000)][int]$Height,
 
-    # 保存先（.png）。すでにあるときは -Force を付けないとエラーにする
+    # 保存先（.png）。ファイル名だけなら templates フォルダーに保存する。すでにあるときは -Force を付けないとエラーにする
     [Parameter(Mandatory)][string]$Out,
     [switch]$Force
 )
@@ -24,6 +26,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
+# 名前だけなら templates フォルダーに置く（フォルダーの指定があれば、その場所のまま）
+if ($Out -notmatch '[\\/:]') { $Out = Join-Path (Join-Path $PSScriptRoot 'templates') $Out }
 $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 if ([System.IO.Path]::GetExtension($Out) -ne '.png') { throw "保存先は .png にしてください: $Out" }
 if ((Test-Path -LiteralPath $Out) -and -not $Force) { throw "すでにあります（上書きするには -Force）: $Out" }

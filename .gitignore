@@ -4,5 +4,8 @@ data/
 # 撮影した画像と OCR の結果（CSV）
 screenshots/
 
+# 見本の画像（実際の画面から切り抜いたもの）
+templates/
+
 # 書き込み途中の一時ファイル
 *.tmp
